@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -41,6 +41,16 @@ const BANNER_CONFIG = {
   },
 };
 
+// Module-level cache & in-flight deduplication prevent blinking / redundant GET /api/health
+// across route transitions (where MainLayout remounts) or StrictMode double-mounts.
+let cachedBannerState = null;
+let inFlightHealthPromise = null;
+
+export function resetSystemBannerCache() {
+  cachedBannerState = null;
+  inFlightHealthPromise = null;
+}
+
 /**
  * Dynamic SystemBanner component that verifies live backend connectivity via GET /api/health.
  * Displays real states: loading, connected, degraded (DB down), unavailable, or maintenance notice.
@@ -49,42 +59,95 @@ export default function SystemBanner({
   maintenanceNotice = import.meta.env.VITE_MAINTENANCE_NOTICE || '',
   onStatusChange,
 }) {
-  const [status, setStatus] = useState('loading');
-  const [message, setMessage] = useState('Verifying connection to SurplusSync backend...');
-  const [healthData, setHealthData] = useState(null);
+  const [status, setStatus] = useState(() => cachedBannerState?.status || 'loading');
+  const [message, setMessage] = useState(
+    () => cachedBannerState?.message || 'Verifying connection to SurplusSync backend...'
+  );
+  const [healthData, setHealthData] = useState(() => cachedBannerState?.healthData || null);
 
-  const verifyConnection = useCallback(async () => {
-    setStatus('loading');
-    setMessage('Verifying connection to SurplusSync backend...');
-    onStatusChange?.({ status: 'loading', health: null });
-
-    try {
-      const payload = await checkApiHealth();
-      const isDbConnected =
-        Boolean(payload?.success) && payload?.data?.database === 'connected';
-
-      if (isDbConnected) {
-        setStatus('connected');
-        setMessage(payload.message || 'Backend connected and MongoDB database online.');
-        setHealthData(payload.data);
-        onStatusChange?.({ status: 'connected', health: payload.data });
-      } else {
-        setStatus('degraded');
-        setMessage(payload?.message || 'Backend API responded, but database is not connected.');
-        setHealthData(payload?.data || null);
-        onStatusChange?.({ status: 'degraded', health: payload?.data || null });
-      }
-    } catch (error) {
-      const reason = extractErrorMessage(error, 'SurplusSync backend API is unavailable.');
-      setStatus('unavailable');
-      setMessage(`API Unavailable: ${reason}`);
-      setHealthData(null);
-      onStatusChange?.({ status: 'unavailable', health: null, error: reason });
-    }
+  // Store callback in a ref so parent inline handlers never re-trigger useEffect loops
+  const onStatusChangeRef = useRef(onStatusChange);
+  useEffect(() => {
+    onStatusChangeRef.current = onStatusChange;
   }, [onStatusChange]);
 
+  const notifyParent = useCallback((next) => {
+    onStatusChangeRef.current?.(next);
+  }, []);
+
+  const verifyConnection = useCallback(
+    async ({ forceRefresh = false } = {}) => {
+      if (!forceRefresh && cachedBannerState) {
+        setStatus(cachedBannerState.status);
+        setMessage(cachedBannerState.message);
+        setHealthData(cachedBannerState.healthData);
+        notifyParent({
+          status: cachedBannerState.status,
+          health: cachedBannerState.healthData,
+          error: cachedBannerState.error,
+        });
+        return;
+      }
+
+      setStatus('loading');
+      setMessage('Verifying connection to SurplusSync backend...');
+      notifyParent({ status: 'loading', health: null });
+
+      if (!inFlightHealthPromise || forceRefresh) {
+        inFlightHealthPromise = checkApiHealth().finally(() => {
+          inFlightHealthPromise = null;
+        });
+      }
+
+      try {
+        const payload = await inFlightHealthPromise;
+        const isDbConnected =
+          Boolean(payload?.success) && payload?.data?.database === 'connected';
+
+        if (isDbConnected) {
+          const nextState = {
+            status: 'connected',
+            message: payload.message || 'Backend connected and MongoDB database online.',
+            healthData: payload.data,
+          };
+          cachedBannerState = nextState;
+          setStatus(nextState.status);
+          setMessage(nextState.message);
+          setHealthData(nextState.healthData);
+          notifyParent({ status: 'connected', health: payload.data });
+        } else {
+          const nextState = {
+            status: 'degraded',
+            message:
+              payload?.message || 'Backend API responded, but database is not connected.',
+            healthData: payload?.data || null,
+          };
+          cachedBannerState = nextState;
+          setStatus(nextState.status);
+          setMessage(nextState.message);
+          setHealthData(nextState.healthData);
+          notifyParent({ status: 'degraded', health: payload?.data || null });
+        }
+      } catch (error) {
+        const reason = extractErrorMessage(error, 'SurplusSync backend API is unavailable.');
+        const nextState = {
+          status: 'unavailable',
+          message: `API Unavailable: ${reason}`,
+          healthData: null,
+          error: reason,
+        };
+        cachedBannerState = null; // Allow retry on next mount/navigation when genuinely down
+        setStatus(nextState.status);
+        setMessage(nextState.message);
+        setHealthData(null);
+        notifyParent({ status: 'unavailable', health: null, error: reason });
+      }
+    },
+    [notifyParent]
+  );
+
   useEffect(() => {
-    verifyConnection();
+    verifyConnection({ forceRefresh: false });
   }, [verifyConnection]);
 
   const config = BANNER_CONFIG[status] || BANNER_CONFIG.loading;
@@ -118,7 +181,7 @@ export default function SystemBanner({
         <Button
           variant="secondary"
           size="sm"
-          onClick={verifyConnection}
+          onClick={() => verifyConnection({ forceRefresh: true })}
           disabled={status === 'loading'}
           className="shrink-0"
         >

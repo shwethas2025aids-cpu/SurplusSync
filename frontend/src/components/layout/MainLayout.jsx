@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 import Navbar from './Navbar';
 import Sidebar from './Sidebar';
 import Footer from './Footer';
@@ -21,10 +21,13 @@ export default function MainLayout({
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [systemStatus, setSystemStatus] = useState('loading');
 
-  function handleStatusChange(nextState) {
-    setSystemStatus(nextState.status);
-    onSystemStatusChange?.(nextState);
-  }
+  const handleStatusChange = useCallback(
+    (nextState) => {
+      setSystemStatus((prev) => (prev === nextState.status ? prev : nextState.status));
+      onSystemStatusChange?.(nextState);
+    },
+    [onSystemStatusChange]
+  );
 
   return (
     <div className="flex min-h-screen w-full overflow-x-hidden bg-slate-50 text-slate-800">

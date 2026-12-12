@@ -20,6 +20,7 @@ const api = axios.create({
 });
 
 let unauthorizedHandler = null;
+let roleMismatchSyncHandler = null;
 
 /**
  * Register a callback invoked when a protected endpoint responds with HTTP 401.
@@ -28,6 +29,15 @@ let unauthorizedHandler = null;
  */
 export function setUnauthorizedHandler(handler) {
   unauthorizedHandler = typeof handler === 'function' ? handler : null;
+}
+
+/**
+ * Register a callback invoked when a trading-capability / role 403 occurs so AuthContext
+ * can re-sync with /api/auth/me in case another tab overwrote the shared HttpOnly cookie.
+ * @param {(() => void)|null} handler
+ */
+export function setRoleMismatchSyncHandler(handler) {
+  roleMismatchSyncHandler = typeof handler === 'function' ? handler : null;
 }
 
 api.interceptors.response.use(
@@ -42,6 +52,10 @@ api.interceptors.response.use(
 
     if (status === 401 && !isAuthAttempt && unauthorizedHandler) {
       unauthorizedHandler();
+    }
+
+    if (status === 403 && !isAuthAttempt && roleMismatchSyncHandler) {
+      roleMismatchSyncHandler();
     }
 
     return Promise.reject(error);

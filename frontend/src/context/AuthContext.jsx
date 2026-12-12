@@ -7,15 +7,35 @@ import {
   useRef,
   useState,
 } from 'react';
+import toast from 'react-hot-toast';
 import {
   getCurrentUser,
   loginUser,
   logoutUser,
   registerBusiness,
 } from '../services/authService';
-import { setUnauthorizedHandler } from '../services/api';
+import {
+  setRoleMismatchSyncHandler,
+  setUnauthorizedHandler,
+} from '../services/api';
 
 const AuthContext = createContext(null);
+const AUTH_CHANNEL_NAME = 'surplussync_auth_sync';
+
+function broadcastAuthChange(user) {
+  if (typeof window === 'undefined' || typeof BroadcastChannel === 'undefined') return;
+  try {
+    const channel = new BroadcastChannel(AUTH_CHANNEL_NAME);
+    channel.postMessage({
+      userId: user?._id || null,
+      tradingRole: user?.tradingRole || null,
+      businessName: user?.businessName || null,
+    });
+    channel.close();
+  } catch {
+    // BroadcastChannel unavailable
+  }
+}
 
 /**
  * Provides application-wide HttpOnly cookie authentication state and helpers.
@@ -84,21 +104,67 @@ export function AuthProvider({ children }) {
     };
   }, []);
 
-  // Automatically clear stale client user state if a protected API returns 401 at runtime
+  // Track currently shown user ID so cross-tab cookie overwrites are detected clearly
+  const activeUserIdRef = useRef(null);
+  useEffect(() => {
+    activeUserIdRef.current = user?._id || null;
+  }, [user?._id]);
+
+  // Automatically clear stale client user state if a protected API returns 401,
+  // or resync /auth/me across sibling browser tabs if shared localhost cookie changed.
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setUser(null);
     });
 
+    setRoleMismatchSyncHandler(() => {
+      refreshUser()
+        .then((synced) => {
+          const prevId = activeUserIdRef.current;
+          if (prevId && synced?._id && String(synced._id) !== String(prevId)) {
+            toast.error(
+              `Session cookie switched in another tab to ${synced.businessName} (${synced.tradingRole}). Use a separate browser profile or Incognito window to keep Buyer and Seller open simultaneously.`
+            );
+          }
+        })
+        .catch(() => {});
+    });
+
+    let channel = null;
+    if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
+      try {
+        channel = new BroadcastChannel(AUTH_CHANNEL_NAME);
+        channel.onmessage = (event) => {
+          const incomingId = event?.data?.userId || null;
+          if (String(incomingId || '') !== String(activeUserIdRef.current || '')) {
+            refreshUser()
+              .then((synced) => {
+                if (synced?.businessName && activeUserIdRef.current && String(synced._id) !== String(activeUserIdRef.current)) {
+                  toast(`Active account switched to ${synced.businessName}.`, { icon: '🔄' });
+                }
+              })
+              .catch(() => {});
+          }
+        };
+      } catch {
+        channel = null;
+      }
+    }
+
     return () => {
       setUnauthorizedHandler(null);
+      setRoleMismatchSyncHandler(null);
+      if (channel) {
+        channel.close();
+      }
     };
-  }, []);
+  }, [refreshUser]);
 
   const login = useCallback(async (credentials) => {
     const response = await loginUser(credentials);
     const loggedInUser = response?.data?.user || null;
     setUser(loggedInUser);
+    broadcastAuthChange(loggedInUser);
     return response;
   }, []);
 
@@ -106,6 +172,7 @@ export function AuthProvider({ children }) {
     const response = await registerBusiness(payload);
     const registeredUser = response?.data?.user || null;
     setUser(registeredUser);
+    broadcastAuthChange(registeredUser);
     return response;
   }, []);
 
@@ -115,6 +182,7 @@ export function AuthProvider({ children }) {
     } finally {
       // Clear local auth state even if cookie was already absent/expired on server
       setUser(null);
+      broadcastAuthChange(null);
     }
   }, []);
 

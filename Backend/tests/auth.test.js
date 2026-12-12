@@ -11,6 +11,8 @@ dotenv.config({ path: path.join(__dirname, '..', '.env'), quiet: true });
 const { connectDB, disconnectDB } = require('../config/db');
 const { app } = require('../server');
 const User = require('../models/User');
+const { Inventory } = require('../models/Inventory');
+const { Activity } = require('../models/Activity');
 const { protect } = require('../middleware/authMiddleware');
 const { authorizeRoles, authorizeTradingCapability } = require('../middleware/roleMiddleware');
 const { errorHandler } = require('../middleware/errorMiddleware');
@@ -37,11 +39,19 @@ describe('Phase 2: User Model, Authentication, and RBAC', () => {
   });
 
   beforeEach(async () => {
-    await User.deleteMany({});
+    await Promise.all([
+      User.deleteMany({}),
+      Inventory.deleteMany({}),
+      Activity.deleteMany({}),
+    ]);
   });
 
   afterAll(async () => {
-    await User.deleteMany({});
+    await Promise.all([
+      User.deleteMany({}),
+      Inventory.deleteMany({}),
+      Activity.deleteMany({}),
+    ]);
     await disconnectDB();
   });
 
@@ -262,6 +272,56 @@ describe('Phase 2: User Model, Authentication, and RBAC', () => {
       // Unauthenticated request fails with 401
       const unauthRes = await request(rbacApp).get('/admin-only');
       expect(unauthRes.status).toBe(401);
+    });
+
+    test('preserves Seller Only (tradingRole: seller) across register, logout, login, /me, and inventory creation', async () => {
+      const sellerAgent = request.agent(app);
+
+      const regRes = await sellerAgent.post('/api/auth/register').send({
+        businessName: 'Green Valley Traders Regression',
+        ownerName: 'Seller One',
+        email: 'seller_reg_test@example.com',
+        password: 'Seller@12345',
+        phone: '9876543210',
+        businessCategory: 'Agriculture / Food',
+        location: 'Pollachi',
+        address: 'Pollachi, Tamil Nadu',
+        tradingRole: 'seller',
+        description: 'Supplier of fresh vegetables.',
+      });
+
+      expect(regRes.status).toBe(201);
+      expect(regRes.body.data.user.tradingRole).toBe('seller');
+
+      await sellerAgent.post('/api/auth/logout');
+
+      const loginRes = await sellerAgent.post('/api/auth/login').send({
+        email: 'seller_reg_test@example.com',
+        password: 'Seller@12345',
+      });
+      expect(loginRes.status).toBe(200);
+      expect(loginRes.body.data.user.tradingRole).toBe('seller');
+
+      const meRes = await sellerAgent.get('/api/auth/me');
+      expect(meRes.status).toBe(200);
+      expect(meRes.body.data.user.tradingRole).toBe('seller');
+
+      // Seller Only can perform seller inventory creation (201) and is blocked from buyer routes (403)
+      const invRes = await sellerAgent.post('/api/inventory').send({
+        productName: 'Fresh Tomatoes',
+        category: 'Vegetables',
+        condition: 'New',
+        pickupLocation: 'Pollachi, Tamil Nadu',
+        description: 'Fresh farm-grown tomatoes available as surplus wholesale stock.',
+        availableQuantity: 100,
+        unit: 'kg',
+        originalPrice: 25,
+        sellingPrice: 20,
+      });
+      expect(invRes.status).toBe(201);
+
+      const buyerOnlyAttempt = await sellerAgent.get('/api/requirements');
+      expect(buyerOnlyAttempt.status).toBe(403);
     });
   });
 });
